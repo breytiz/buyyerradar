@@ -67,6 +67,11 @@ def q(sql, *args):
 
 for statement in SCHEMA:
     q(statement)
+for column in ("name", "username"):   # upgrade older databases
+    try:
+        q(f"ALTER TABLE leads ADD COLUMN {column} TEXT")
+    except Exception:
+        pass   # column already exists
 
 def matches(text, words):
     """Keywords found in a buyer post; empty list if it isn't a buyer post."""
@@ -124,39 +129,56 @@ async def add_group(event, listener, user, arg):
     uid, limit = user["id"], GROUP_LIMITS[user["plan"]]
     parsed = parse_group(arg)
     if not parsed:
-        return await event.reply("Use: /addgroup @groupname or /addgroup https://t.me/+invitecode")
+        return await say(event, "ADD A GROUP", "Use: /addgroup @groupname\nor /addgroup https://t.me/+invitecode")
     count = lambda: q("SELECT COUNT(*) c FROM groups WHERE user_id=?", uid)[0]["c"]
     if count() >= limit:
-        return await event.reply(f"Your plan allows {limit} groups. Use /removegroup first.")
-    await event.reply("Adding the group. This can take a few minutes.")
+        return await say(event, "GROUP LIMIT", f"Your plan allows {limit} groups. Use /removegroup first.")
+    await say(event, "ADDING GROUP", "⏳ This can take a few minutes.")
     try:
         chat = await join_group(listener, *parsed)
     except InviteRequestSentError:
-        return await event.reply("Join request sent. After a group admin approves it, send /addgroup again.")
+        return await say(event, "REQUEST SENT", "After a group admin approves it, send /addgroup again.")
     except UserAlreadyParticipantError:
-        return await event.reply("Already joined. Send /addgroup again.")
+        return await say(event, "ALREADY JOINED", "Send /addgroup again.")
     except FloodWaitError as err:
-        return await event.reply(f"Telegram is limiting joins. Try again in {err.seconds // 60 + 1} minutes.")
+        return await say(event, "PLEASE WAIT", f"Telegram is limiting joins. Try again in {err.seconds // 60 + 1} minutes.")
     except Exception:
         logging.exception("Join failed")
-        return await event.reply("Could not join. Check that the link is correct and still valid.")
+        return await say(event, "COULD NOT JOIN", "❌ Check that the link is correct and still valid.")
     if count() >= limit:
-        return await event.reply(f"Your plan allows {limit} groups.")
+        return await say(event, "GROUP LIMIT", f"Your plan allows {limit} groups.")
     q("INSERT INTO groups VALUES(?,?,?,?) ON CONFLICT(user_id, chat_id) DO UPDATE SET title=excluded.title, ref=excluded.ref", uid, utils.get_peer_id(chat), chat.title, arg.strip())
-    await event.reply(f"Now scanning: {chat.title}")
+    await say(event, "NOW SCANNING", f"📡 {html.escape(chat.title)}")
 
-HELP = f"""<b>{html.escape(BOT_NAME)}</b>
-/activate KEY - use a license key
-/add word, word - add keywords
-/remove word - remove a keyword
-/keywords - list keywords
-/addgroup link - scan a group
-/removegroup number - stop scanning it
-/groups - list your groups
-/recent - last 10 buyer leads
-/pause /resume - stop or restart alerts
-/status - your plan
-/plans - prices"""
+LINE = "✦ ━━━━━━━━━━━━ ✦"
+
+def card(title, body=""):
+    return f"⭐ <b>{title}</b> ⭐\n{LINE}" + (f"\n{body}" if body else "")
+
+async def say(event, title, body=""):
+    await event.reply(card(title, body), parse_mode="html", link_preview=False)
+
+HELP = card(html.escape(BOT_NAME.upper()), """<i>Find buyers before your competitors do.</i>
+
+🔑 <b>ACCOUNT</b>
+/activate KEY • use a license key
+/status • plan and alerts left
+/plans • prices
+
+📡 <b>GROUPS</b>
+/addgroup link • scan a group
+/groups • your groups
+/removegroup number • stop scanning
+
+🔎 <b>KEYWORDS</b>
+/add word, word • add keywords
+/keywords • your keywords
+/remove word • delete a keyword
+
+🔔 <b>ALERTS</b>
+/recent • last 10 buyers
+/pause • stop alerts
+/resume • restart alerts""")
 
 async def command(event, admins, listener):
     if not event.is_private:
@@ -168,37 +190,44 @@ async def command(event, admins, listener):
     if cmd in ("/start", "/help"):
         return await event.reply(HELP, parse_mode="html")
     if cmd == "/plans":
-        lines = [f"{n.upper()}: ₱{p} | {d} day(s) | {k or 'Unlimited'} keywords | {a or 'Unlimited'} alerts/day"
+        lines = [f"🌟 <b>{d} DAY {n.upper()}</b> • ₱{p}\n     {k or 'Unlimited'} keywords • "
+                 f"{a or 'Unlimited'} alerts/day • {GROUP_LIMITS[n]} groups"
                  for n, (p, d, k, a) in PLANS.items()]
-        return await event.reply("\n".join(lines))
+        return await say(event, "PLANS", "\n\n".join(lines))
     if cmd == "/genkey" and uid in admins:
         if arg not in PLANS:
-            return await event.reply("Use: /genkey " + "|".join(PLANS))
+            return await say(event, "CREATE A KEY", "Use: /genkey " + "|".join(PLANS))
         key = "LF-" + secrets.token_hex(8).upper()
         q("INSERT INTO licenses(key,plan) VALUES(?,?)", key, arg)
-        return await event.reply(f"<code>{key}</code> ({arg})", parse_mode="html")
+        return await say(event, "NEW LICENSE KEY",
+                         f"🔑 <code>{key}</code>\n📦 Plan: <b>{arg.upper()}</b>\n\n<i>Tap the key to copy it.</i>")
     if cmd == "/activate":
         plan = activate(uid, arg)
-        return await event.reply(f"Activated: {plan.upper()}" if plan else "Invalid or used key.")
+        if not plan:
+            return await say(event, "KEY NOT ACCEPTED", "❌ That key is invalid or already used.")
+        return await say(event, "PLAN ACTIVATED",
+                         f"✅ Welcome to <b>{plan.upper()}</b>!\n\nNext: /addgroup then /add")
 
     user = active_user(uid)
     if not user:
-        return await event.reply("No active plan. Use /activate KEY or see /plans.")
-    max_kw = PLANS[user["plan"]][2]
+        return await say(event, "NO ACTIVE PLAN", "🔒 Use /activate KEY or see /plans.")
+    _, _, max_kw, max_alerts = PLANS[user["plan"]]
     words = [r["word"] for r in q("SELECT word FROM keywords WHERE user_id=?", uid)]
-
     mine = q("SELECT * FROM groups WHERE user_id=? ORDER BY title, chat_id", uid)
+    e = html.escape
 
     if cmd == "/addgroup":
         await add_group(event, listener, user, arg)
     elif cmd == "/groups":
-        await event.reply("\n".join(f"{i}. {g['title']}" for i, g in enumerate(mine, 1))
-                          or "No groups yet. Use /addgroup.")
+        body = "\n".join(f"{i}. 📡 {e(g['title'])}" for i, g in enumerate(mine, 1))
+        await say(event, f"YOUR GROUPS ({len(mine)}/{GROUP_LIMITS[user['plan']]})",
+                  body or "No groups yet. Use /addgroup.")
     elif cmd == "/removegroup":
         if not (arg.isdigit() and 0 < int(arg) <= len(mine)):
-            return await event.reply("Use: /removegroup NUMBER (see /groups)")
-        q("DELETE FROM groups WHERE user_id=? AND chat_id=?", uid, mine[int(arg) - 1]["chat_id"])
-        await event.reply("Removed.")
+            return await say(event, "REMOVE A GROUP", "Use: /removegroup NUMBER (see /groups)")
+        gone = mine[int(arg) - 1]
+        q("DELETE FROM groups WHERE user_id=? AND chat_id=?", uid, gone["chat_id"])
+        await say(event, "GROUP REMOVED", f"🗑 {e(gone['title'])}")
     elif cmd == "/add":
         new = list(dict.fromkeys(w.strip().lower() for w in arg.split(",") if w.strip()))
         new = [w for w in new if w not in words and len(w) <= 50]
@@ -206,23 +235,51 @@ async def command(event, admins, listener):
             new = new[:max(0, max_kw - len(words))]
         for w in new:
             q("INSERT INTO keywords VALUES(?,?) ON CONFLICT DO NOTHING", uid, w)
-        await event.reply("Added: " + ", ".join(new) if new else "Nothing added (empty, duplicate, or plan limit).")
+        if new:
+            await say(event, "KEYWORDS ADDED", "\n".join(f"✅ {e(w)}" for w in new))
+        else:
+            await say(event, "NOTHING ADDED", "Empty, already added, or your plan limit is reached.")
     elif cmd == "/remove":
-        q("DELETE FROM keywords WHERE user_id=? AND word=?", uid, arg.lower())
-        await event.reply("Removed.")
+        word = arg.lower()
+        if word not in words:
+            return await say(event, "NOT FOUND", "That keyword isn't on your list. See /keywords.")
+        q("DELETE FROM keywords WHERE user_id=? AND word=?", uid, word)
+        await say(event, "KEYWORD REMOVED", f"🗑 {e(word)}")
     elif cmd == "/keywords":
-        await event.reply(", ".join(words[:max_kw]) or "No keywords yet. Use /add.")
+        shown = words[:max_kw]
+        await say(event, f"YOUR KEYWORDS ({len(shown)}/{max_kw or '∞'})",
+                  "\n".join(f"🔎 {e(w)}" for w in shown) or "No keywords yet. Use /add.")
     elif cmd in ("/pause", "/resume"):
         q("UPDATE users SET paused=? WHERE id=?", int(cmd == "/pause"), uid)
-        await event.reply("Alerts paused." if cmd == "/pause" else "Alerts resumed.")
+        if cmd == "/pause":
+            await say(event, "ALERTS PAUSED", "⏸ Use /resume to turn them on.")
+        else:
+            await say(event, "ALERTS RESUMED", "▶️ You're scanning again.")
     elif cmd == "/status":
-        left = (user["expires"] - time.time()) / 3600
-        await event.reply(f"Plan: {user['plan'].upper()}\nHours left: {left:.0f}\n"
-                          f"Alerts: {'paused' if user['paused'] else 'on'}")
+        used = q("SELECT COUNT(*) AS c FROM leads WHERE user_id=? AND created>?",
+                 uid, time.time() - 86400)[0]["c"]
+        left = "Unlimited" if max_alerts is None else f"{max(0, max_alerts - used)} of {max_alerts}"
+        minutes = int((user["expires"] - time.time()) // 60)
+        days, rest = divmod(minutes, 1440)
+        ends = time.strftime("%b %d, %I:%M %p", time.localtime(user["expires"]))
+        await say(event, "YOUR STATUS",
+                  f"💎 Plan: <b>{user['plan'].upper()}</b>\n"
+                  f"⏳ Time left: <b>{days}d {rest // 60}h {rest % 60}m</b>\n"
+                  f"📅 Ends: {ends}\n\n"
+                  f"🚨 Alerts left: <b>{left}</b>\n"
+                  f"📨 Used in last 24h: {used}\n"
+                  f"🔎 Keywords: {len(words)}/{max_kw or '∞'}\n"
+                  f"📡 Groups: {len(mine)}/{GROUP_LIMITS[user['plan']]}\n\n"
+                  f"{'⏸ Alerts are paused' if user['paused'] else '🟢 Alerts are on'}")
     elif cmd == "/recent":
         rows = q("SELECT * FROM leads WHERE user_id=? ORDER BY created DESC LIMIT 10", uid)
-        out = "\n\n".join(f"{r['matched']}: {r['text'][:100]}\n{r['link'] or r['source']}" for r in rows)
-        await event.reply(out or "No leads yet.", link_preview=False)
+        out = []
+        for i, r in enumerate(rows, 1):
+            who = f"@{e(r['username'])}" if r["username"] else e(r["name"] or "Unknown") + " (no username)"
+            where = f'<a href="{e(r["link"])}">View post</a>' if r["link"] else e(r["source"])
+            out.append(f"<b>{i}.</b> 👤 {who}\n💬 <i>{e(r['text'][:100])}</i>\n"
+                       f"🏷 {e(r['matched'])} • {where}")
+        await say(event, "RECENT BUYERS", "\n\n".join(out) or "No leads yet.")
     else:
         await event.reply(HELP, parse_mode="html")
 
@@ -266,8 +323,9 @@ async def on_post(event, bot):
         if max_alerts is not None and sent >= max_alerts:
             continue
         matched = ", ".join(found)
-        q("INSERT INTO leads VALUES(?,?,?,?,?,?,?,?)",
-          uid, buyer_id, digest, text[:500], matched, source, link, time.time())
+        q("INSERT INTO leads(user_id,buyer_id,hash,text,matched,source,link,created,name,username) "
+          "VALUES(?,?,?,?,?,?,?,?,?,?)",
+          uid, buyer_id, digest, text[:500], matched, source, link, time.time(), name, username)
 
         e = html.escape
         who = e(name) + (f" (@{e(username)})" if username else "")
