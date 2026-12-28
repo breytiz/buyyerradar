@@ -16,4 +16,5 @@ assert bot.parse_group("https://t.me/buysell_ph") == ("public", "buysell_ph")
 assert bot.parse_group("t.me/+AbC-123_x") == ("invite", "AbC-123_x")
 assert bot.parse_group("https://t.me/joinchat/AbC123") == ("invite", "AbC123")
 assert bot.parse_group("hello") is None
+bot.q("INSERT INTO ignored VALUES(?,?) ON CONFLICT DO NOTHING", 1, 2)
 print("group tests passed")

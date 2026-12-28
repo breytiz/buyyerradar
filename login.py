@@ -1,11 +1,9 @@
-# Run once to log in the scanner account, then restart the service.
-import os
-from dotenv import load_dotenv
+# Run on your OWN computer or phone. It prints the SESSION_STRING for Render.
 from telethon.sync import TelegramClient
+from telethon.sessions import StringSession
 
-load_dotenv()
-path = os.path.join(os.getenv("DATA_DIR", "."), "listener_session")
-with TelegramClient(path, int(os.environ["API_ID"]), os.environ["API_HASH"]):
-    pass
-open(os.path.join(os.getenv("DATA_DIR", "."), "logged_in"), "w").close()
-print("Logged in. Now restart the service.")
+api_id = int(input("API_ID: "))
+api_hash = input("API_HASH: ").strip()
+with TelegramClient(StringSession(), api_id, api_hash) as client:
+    print("\nSESSION_STRING (keep it secret):\n")
+    print(client.session.save())

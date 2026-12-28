@@ -1,6 +1,7 @@
 import asyncio, hashlib, html, logging, os, re, secrets, sqlite3, time
 from dotenv import load_dotenv
 from telethon import TelegramClient, events, Button, utils
+from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError, InviteRequestSentError, UserAlreadyParticipantError
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
@@ -25,23 +26,47 @@ join_lock = asyncio.Lock()
 last_join = 0.0
 BUY_RE = re.compile(r"(?<!\w)(lf|wtb|iso|looking for|want to buy|in search of)(?!\w)", re.I)
 
-DATA_DIR = os.getenv("DATA_DIR", ".")   # on Render: the persistent disk
-db = sqlite3.connect(os.path.join(DATA_DIR, "lfbot.db"))
-db.row_factory = sqlite3.Row
-db.executescript("""
-CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, plan TEXT, expires REAL, paused INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS licenses(key TEXT PRIMARY KEY, plan TEXT, used_by INTEGER);
-CREATE TABLE IF NOT EXISTS keywords(user_id INTEGER, word TEXT, UNIQUE(user_id, word));
-CREATE TABLE IF NOT EXISTS groups(user_id INTEGER, chat_id INTEGER, title TEXT, ref TEXT,
-  UNIQUE(user_id, chat_id));
-CREATE TABLE IF NOT EXISTS ignored(user_id INTEGER, buyer_id INTEGER, UNIQUE(user_id, buyer_id));
-CREATE TABLE IF NOT EXISTS leads(user_id INTEGER, buyer_id INTEGER, hash TEXT, text TEXT,
-  matched TEXT, source TEXT, link TEXT, created REAL);
-""")
+DB_URL = os.getenv("DATABASE_URL")
+if os.getenv("RENDER") and not DB_URL:
+    raise SystemExit("Set DATABASE_URL: Render free wipes local files.")
+SCHEMA = [
+    "CREATE TABLE IF NOT EXISTS users(id BIGINT PRIMARY KEY, plan TEXT, expires DOUBLE PRECISION, paused INTEGER DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS licenses(key TEXT PRIMARY KEY, plan TEXT, used_by BIGINT)",
+    "CREATE TABLE IF NOT EXISTS keywords(user_id BIGINT, word TEXT, UNIQUE(user_id, word))",
+    "CREATE TABLE IF NOT EXISTS ignored(user_id BIGINT, buyer_id BIGINT, UNIQUE(user_id, buyer_id))",
+    "CREATE TABLE IF NOT EXISTS groups(user_id BIGINT, chat_id BIGINT, title TEXT, ref TEXT, UNIQUE(user_id, chat_id))",
+    "CREATE TABLE IF NOT EXISTS leads(user_id BIGINT, buyer_id BIGINT, hash TEXT, text TEXT, "
+    "matched TEXT, source TEXT, link TEXT, created DOUBLE PRECISION)",
+]
+
+def connect():
+    if DB_URL:
+        import psycopg
+        from psycopg.rows import dict_row
+        return psycopg.connect(DB_URL, autocommit=True, row_factory=dict_row, prepare_threshold=None)
+    con = sqlite3.connect(os.path.join(os.getenv("DATA_DIR", "."), "lfbot.db"), isolation_level=None)
+    con.row_factory = sqlite3.Row
+    return con
+
+db = connect()
 
 def q(sql, *args):
-    with db:
-        return db.execute(sql, args).fetchall()
+    global db
+    if DB_URL:
+        sql = sql.replace("?", "%s")
+        import psycopg
+        if db.closed or db.broken:
+            db = connect()
+        try:
+            cur = db.execute(sql, args)
+        except psycopg.OperationalError:   # dropped connection: reconnect once
+            db = connect()
+            cur = db.execute(sql, args)
+        return cur.fetchall() if cur.description else []
+    return db.execute(sql, args).fetchall()
+
+for statement in SCHEMA:
+    q(statement)
 
 def matches(text, words):
     """Keywords found in a buyer post; empty list if it isn't a buyer post."""
@@ -54,16 +79,15 @@ def active_user(uid):
     return r[0] if r else None
 
 def activate(uid, key):
-    with db:
-        lic = db.execute("SELECT plan FROM licenses WHERE key=? AND used_by IS NULL", (key,)).fetchone()
-        if not lic:
-            return None
-        plan = lic["plan"]
-        old = db.execute("SELECT expires FROM users WHERE id=? AND plan=?", (uid, plan)).fetchone()
-        start = max(time.time(), old["expires"] if old else 0)   # same plan stacks
-        db.execute("UPDATE licenses SET used_by=? WHERE key=?", (uid, key))
-        db.execute("INSERT OR REPLACE INTO users(id,plan,expires,paused) VALUES(?,?,?,0)",
-                   (uid, plan, start + PLANS[plan][1] * 86400))
+    # one statement claims the key, so it can't be used twice
+    lic = q("UPDATE licenses SET used_by=? WHERE key=? AND used_by IS NULL RETURNING plan", uid, key)
+    if not lic:
+        return None
+    plan = lic[0]["plan"]
+    old = q("SELECT expires FROM users WHERE id=? AND plan=?", uid, plan)
+    start = max(time.time(), old[0]["expires"] if old else 0)   # same plan stacks
+    q("INSERT INTO users(id,plan,expires,paused) VALUES(?,?,?,0) ON CONFLICT(id) DO UPDATE "
+      "SET plan=excluded.plan, expires=excluded.expires, paused=0", uid, plan, start + PLANS[plan][1] * 86400)
     return plan
 
 def parse_group(text):
@@ -118,7 +142,7 @@ async def add_group(event, listener, user, arg):
         return await event.reply("Could not join. Check that the link is correct and still valid.")
     if count() >= limit:
         return await event.reply(f"Your plan allows {limit} groups.")
-    q("INSERT OR REPLACE INTO groups VALUES(?,?,?,?)", uid, utils.get_peer_id(chat), chat.title, arg.strip())
+    q("INSERT INTO groups VALUES(?,?,?,?) ON CONFLICT(user_id, chat_id) DO UPDATE SET title=excluded.title, ref=excluded.ref", uid, utils.get_peer_id(chat), chat.title, arg.strip())
     await event.reply(f"Now scanning: {chat.title}")
 
 HELP = f"""<b>{html.escape(BOT_NAME)}</b>
@@ -163,7 +187,7 @@ async def command(event, admins, listener):
     max_kw = PLANS[user["plan"]][2]
     words = [r["word"] for r in q("SELECT word FROM keywords WHERE user_id=?", uid)]
 
-    mine = q("SELECT * FROM groups WHERE user_id=? ORDER BY rowid", uid)
+    mine = q("SELECT * FROM groups WHERE user_id=? ORDER BY title, chat_id", uid)
 
     if cmd == "/addgroup":
         await add_group(event, listener, user, arg)
@@ -181,7 +205,7 @@ async def command(event, admins, listener):
         if max_kw is not None:
             new = new[:max(0, max_kw - len(words))]
         for w in new:
-            q("INSERT OR IGNORE INTO keywords VALUES(?,?)", uid, w)
+            q("INSERT INTO keywords VALUES(?,?) ON CONFLICT DO NOTHING", uid, w)
         await event.reply("Added: " + ", ".join(new) if new else "Nothing added (empty, duplicate, or plan limit).")
     elif cmd == "/remove":
         q("DELETE FROM keywords WHERE user_id=? AND word=?", uid, arg.lower())
@@ -223,7 +247,7 @@ async def on_post(event, bot):
 
     for user in q("SELECT * FROM users WHERE expires>? AND paused=0", time.time()):
         uid = user["id"]
-        allowed = q("SELECT chat_id FROM groups WHERE user_id=? ORDER BY rowid LIMIT ?",
+        allowed = q("SELECT chat_id FROM groups WHERE user_id=? ORDER BY title, chat_id LIMIT ?",
                     uid, GROUP_LIMITS[user["plan"]])
         if event.chat_id not in [g["chat_id"] for g in allowed]:
             continue
@@ -263,18 +287,38 @@ async def on_post(event, bot):
         except Exception:
             logging.exception("Could not alert %s", uid)
 
+async def ping(reader, writer):
+    """Tiny web page so Render sees an open port and the pinger gets an answer."""
+    try:
+        await asyncio.wait_for(reader.readline(), 10)
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+        await writer.drain()
+    except Exception:
+        pass
+    finally:
+        writer.close()
+
 async def main():
     api_id, api_hash = int(os.environ["API_ID"]), os.environ["API_HASH"]
     admins = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
-    bot = TelegramClient(os.path.join(DATA_DIR, "bot_session"), api_id, api_hash)
-    await bot.start(bot_token=os.environ["BOT_TOKEN"])
+    saved = os.getenv("SESSION_STRING")
+    if os.getenv("PORT"):
+        await asyncio.start_server(ping, "0.0.0.0", int(os.environ["PORT"]))
     if os.getenv("RENDER"):
-        # don't open the scanner session until login.py has finished writing it
-        while not os.path.exists(os.path.join(DATA_DIR, "logged_in")):
-            logging.warning("Scanner account not logged in. Run: python login.py")
-            await asyncio.sleep(30)
-    listener = TelegramClient(os.path.join(DATA_DIR, "listener_session"), api_id, api_hash)
-    await listener.start()   # first run asks for the listener account's phone and code
+        if not saved:
+            raise SystemExit("Set SESSION_STRING (run login.py on your own device).")
+        # let the old copy shut down first: two copies on one login can revoke it
+        await asyncio.sleep(120)
+    bot = TelegramClient(StringSession() if saved else "bot_session", api_id, api_hash)
+    listener = TelegramClient(StringSession(saved) if saved else "listener_session", api_id, api_hash)
+    await bot.start(bot_token=os.environ["BOT_TOKEN"])
+    if saved:
+        await listener.connect()
+        if not await listener.is_user_authorized():
+            raise SystemExit("SESSION_STRING is no longer valid. Run login.py again.")
+        await listener.get_dialogs()   # load the joined groups
+    else:
+        await listener.start()   # first run asks for phone and code
 
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/"))
     async def _cmd(event):
@@ -282,7 +326,7 @@ async def main():
 
     @bot.on(events.CallbackQuery(pattern=rb"^ig:(-?\d+)$"))
     async def _ignore(event):
-        q("INSERT OR IGNORE INTO ignored VALUES(?,?)", event.sender_id, int(event.pattern_match.group(1)))
+        q("INSERT INTO ignored VALUES(?,?) ON CONFLICT DO NOTHING", event.sender_id, int(event.pattern_match.group(1)))
         await event.answer("You won't get alerts from this buyer again.", alert=True)
 
     @listener.on(events.NewMessage(incoming=True))
