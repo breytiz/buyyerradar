@@ -1,4 +1,5 @@
 import asyncio, hashlib, html, logging, os, re, secrets, sqlite3, time
+from types import SimpleNamespace
 from dotenv import load_dotenv
 from telethon import TelegramClient, events, Button, utils
 from telethon.sessions import StringSession
@@ -10,14 +11,16 @@ from telethon.tl.types import Channel, ChatInviteAlready
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 BOT_NAME = os.getenv("BOT_NAME", "LF Buyer Detector")
+SELLER = os.getenv("SELLER_USERNAME", "").strip().lstrip("@")   # who buyers DM for keys
+limit_notified = {}
 
 # plan: (price PHP, days, max keywords, max alerts per day); None = unlimited
 PLANS = {
-    "trial": (15, 1, 5, 50),
-    "go": (30, 3, 15, 150),
-    "plus": (95, 7, 25, 300),
-    "pro": (239, 15, 50, 500),
-    "vip": (339, 30, None, None),
+    "trial": (10, 1, 5, 50),
+    "go": (27, 3, 15, 150),
+    "plus": (59, 7, 25, 300),
+    "pro": (189, 15, 50, 500),
+    "vip": (219, 30, None, None),
 }
 # max groups each client can add
 GROUP_LIMITS = {"trial": 2, "go": 5, "plus": 10, "pro": 20, "vip": 30}
@@ -72,6 +75,58 @@ for column in ("name", "username"):   # upgrade older databases
         q(f"ALTER TABLE leads ADD COLUMN {column} TEXT")
     except Exception:
         pass   # column already exists
+try:
+    q("ALTER TABLE users ADD COLUMN reminded INTEGER DEFAULT 0")
+except Exception:
+    pass
+
+# Demand Radar: products to count. name: spellings. Edit this list to fit your sellers.
+TREND_PRODUCTS = {
+    "CapCut": ["capcut"], "Spotify": ["spotify", "spoti"], "Netflix": ["netflix", "nf"],
+    "Canva": ["canva"], "ChatGPT": ["chatgpt", "gpt"], "YouTube": ["youtube", "yt"],
+    "Disney+": ["disney", "disney+"], "Viu": ["viu"], "Prime": ["prime"], "HBO": ["hbo", "max"],
+}
+TREND_PLANS = ("go", "plus", "pro", "vip")
+counted = {}   # (chat, buyer, post) -> time, so reposts aren't counted twice
+
+q("CREATE TABLE IF NOT EXISTS trends(chat_id BIGINT, product TEXT, hour BIGINT, n INTEGER, "
+  "UNIQUE(chat_id, product, hour))")
+
+def count_demand(chat_id, buyer_id, digest, text):
+    if not q("SELECT 1 AS x FROM groups WHERE chat_id=? LIMIT 1", chat_id):
+        return
+    now = time.time()
+    key = (chat_id, buyer_id, digest)
+    if now - counted.get(key, 0) < 86400:
+        return
+    if len(counted) > 5000:
+        counted.clear()
+    counted[key] = now
+    for product, spellings in TREND_PRODUCTS.items():
+        if matches(text, spellings):
+            q("INSERT INTO trends VALUES(?,?,?,1) ON CONFLICT(chat_id, product, hour) "
+              "DO UPDATE SET n=trends.n+1", chat_id, product, int(now // 3600))
+
+def trends_text(uid, plan):
+    """Top requested products in this user's own groups, last 24 hours."""
+    mine = q("SELECT chat_id FROM groups WHERE user_id=? ORDER BY title, chat_id LIMIT ?",
+             uid, GROUP_LIMITS[plan])
+    totals, hours = {}, {}
+    since = int(time.time() // 3600) - 23
+    for g in mine:
+        for r in q("SELECT product, hour, n FROM trends WHERE chat_id=? AND hour>=?", g["chat_id"], since):
+            totals[r["product"]] = totals.get(r["product"], 0) + r["n"]
+            hours[r["hour"]] = hours.get(r["hour"], 0) + r["n"]
+    if not totals:
+        return "No data yet. Add groups with /addgroup and check back later."
+    top = sorted(totals.items(), key=lambda x: (-x[1], x[0]))[:10 if plan == "vip" else 5]
+    lines = [f"{'🔥' if i == 1 else '📈'} {i}. <b>{p}</b>: {n} request{'s' if n != 1 else ''}"
+             for i, (p, n) in enumerate(top, 1)]
+    out = "Last 24 hours in your groups\n\n" + "\n".join(lines)
+    if plan == "vip":
+        busiest = max(hours, key=hours.get)
+        out += "\n\n⏰ Busiest hour: " + time.strftime("%I %p", time.localtime(busiest * 3600)).lstrip("0")
+    return out
 
 def matches(text, words):
     """Keywords found in a buyer post; empty list if it isn't a buyer post."""
@@ -92,7 +147,7 @@ def activate(uid, key):
     old = q("SELECT expires FROM users WHERE id=? AND plan=?", uid, plan)
     start = max(time.time(), old[0]["expires"] if old else 0)   # same plan stacks
     q("INSERT INTO users(id,plan,expires,paused) VALUES(?,?,?,0) ON CONFLICT(id) DO UPDATE "
-      "SET plan=excluded.plan, expires=excluded.expires, paused=0", uid, plan, start + PLANS[plan][1] * 86400)
+      "SET plan=excluded.plan, expires=excluded.expires, paused=0, reminded=0", uid, plan, start + PLANS[plan][1] * 86400)
     return plan
 
 def parse_group(text):
@@ -132,7 +187,8 @@ async def add_group(event, listener, user, arg):
         return await say(event, "ADD A GROUP", "Use: /addgroup @groupname\nor /addgroup https://t.me/+invitecode")
     count = lambda: q("SELECT COUNT(*) c FROM groups WHERE user_id=?", uid)[0]["c"]
     if count() >= limit:
-        return await say(event, "GROUP LIMIT", f"Your plan allows {limit} groups. Use /removegroup first.")
+        return await say(event, "GROUP LIMIT", f"Your plan allows {limit} groups. Use /removegroup first, "
+                         "or upgrade for more.", upgrade_buttons(user["plan"]))
     await say(event, "ADDING GROUP", "⏳ This can take a few minutes.")
     try:
         chat = await join_group(listener, *parsed)
@@ -155,8 +211,28 @@ LINE = "✦ ━━━━━━━━━━━━ ✦"
 def card(title, body=""):
     return f"⭐ <b>{title}</b> ⭐\n{LINE}" + (f"\n{body}" if body else "")
 
-async def say(event, title, body=""):
-    await event.reply(card(title, body), parse_mode="html", link_preview=False)
+async def say(event, title, body="", buttons=None):
+    await event.reply(card(title, body), parse_mode="html", link_preview=False, buttons=buttons)
+
+def upgrade_buttons(plan=None, label="👑 Get VIP"):
+    """A button to DM the seller; nothing for VIP users or if no seller is set."""
+    if not SELLER or plan == "vip":
+        return None
+    return [[Button.url(label, f"https://t.me/{SELLER}")]]
+
+def menu_buttons(plan=None):
+    rows = [[Button.inline("📊 My Status", b"m:status"), Button.inline("🚨 Recent Buyers", b"m:recent")],
+            [Button.inline("🔎 Keywords", b"m:keywords"), Button.inline("📡 Groups", b"m:groups")],
+            [Button.inline("📈 Demand Radar", b"m:trends"), Button.inline("💎 View Plans", b"m:plans")]]
+    return rows + (upgrade_buttons(plan) or [])
+
+async def show_menu(event):
+    user = active_user(event.sender_id)
+    plan = user["plan"] if user else None
+    await event.reply(HELP, parse_mode="html", buttons=menu_buttons(plan))
+
+VIP_PERKS = ("👑 <b>VIP UNLOCKS</b>\n✅ Unlimited keywords\n✅ Unlimited alerts\n"
+             "✅ Up to 30 groups\n✅ 30 full days")
 
 HELP = card(html.escape(BOT_NAME.upper()), """<i>Find buyers before your competitors do.</i>
 
@@ -177,6 +253,7 @@ HELP = card(html.escape(BOT_NAME.upper()), """<i>Find buyers before your competi
 
 🔔 <b>ALERTS</b>
 /recent • last 10 buyers
+/trends • what buyers want most (Go and up)
 /pause • stop alerts
 /resume • restart alerts""")
 
@@ -188,12 +265,12 @@ async def command(event, admins, listener):
     cmd, arg = cmd.lower().split("@")[0], arg.strip()
 
     if cmd in ("/start", "/help"):
-        return await event.reply(HELP, parse_mode="html")
+        return await show_menu(event)
     if cmd == "/plans":
         lines = [f"🌟 <b>{d} DAY {n.upper()}</b> • ₱{p}\n     {k or 'Unlimited'} keywords • "
                  f"{a or 'Unlimited'} alerts/day • {GROUP_LIMITS[n]} groups"
                  for n, (p, d, k, a) in PLANS.items()]
-        return await say(event, "PLANS", "\n\n".join(lines))
+        return await say(event, "PLANS", "\n\n".join(lines) + "\n\n📈 Demand Radar: Go and above\n\n" + VIP_PERKS, upgrade_buttons())
     if cmd == "/genkey" and uid in admins:
         if arg not in PLANS:
             return await say(event, "CREATE A KEY", "Use: /genkey " + "|".join(PLANS))
@@ -205,12 +282,15 @@ async def command(event, admins, listener):
         plan = activate(uid, arg)
         if not plan:
             return await say(event, "KEY NOT ACCEPTED", "❌ That key is invalid or already used.")
+        badge = "👑" if plan == "vip" else "✅"
         return await say(event, "PLAN ACTIVATED",
-                         f"✅ Welcome to <b>{plan.upper()}</b>!\n\nNext: /addgroup then /add")
+                         f"{badge} Welcome to <b>{plan.upper()}</b>!\n\n<b>Catch your first buyer:</b>\n"
+                         "1️⃣ /addgroup @groupname\n2️⃣ /add your product\n3️⃣ Watch for alerts 🚨",
+                         menu_buttons(plan))
 
     user = active_user(uid)
     if not user:
-        return await say(event, "NO ACTIVE PLAN", "🔒 Use /activate KEY or see /plans.")
+        return await say(event, "NO ACTIVE PLAN", "🔒 Use /activate KEY or see /plans.", upgrade_buttons(label="🔑 Get a key"))
     _, _, max_kw, max_alerts = PLANS[user["plan"]]
     words = [r["word"] for r in q("SELECT word FROM keywords WHERE user_id=?", uid)]
     mine = q("SELECT * FROM groups WHERE user_id=? ORDER BY title, chat_id", uid)
@@ -238,7 +318,8 @@ async def command(event, admins, listener):
         if new:
             await say(event, "KEYWORDS ADDED", "\n".join(f"✅ {e(w)}" for w in new))
         else:
-            await say(event, "NOTHING ADDED", "Empty, already added, or your plan limit is reached.")
+            await say(event, "NOTHING ADDED", "Empty, already added, or your plan limit is reached.",
+                      upgrade_buttons(user["plan"]))
     elif cmd == "/remove":
         word = arg.lower()
         if word not in words:
@@ -270,7 +351,14 @@ async def command(event, admins, listener):
                   f"📨 Used in last 24h: {used}\n"
                   f"🔎 Keywords: {len(words)}/{max_kw or '∞'}\n"
                   f"📡 Groups: {len(mine)}/{GROUP_LIMITS[user['plan']]}\n\n"
-                  f"{'⏸ Alerts are paused' if user['paused'] else '🟢 Alerts are on'}")
+                  f"{'⏸ Alerts are paused' if user['paused'] else '🟢 Alerts are on'}"
+                  + ("" if user["plan"] == "vip" else "\n\n" + VIP_PERKS), upgrade_buttons(user["plan"]))
+    elif cmd == "/trends":
+        if user["plan"] not in TREND_PLANS:
+            return await say(event, "DEMAND RADAR",
+                             "🔒 See what buyers want most. Available on <b>3 Day Go</b> and above.",
+                             upgrade_buttons(user["plan"], "🔓 Upgrade"))
+        await say(event, "DEMAND RADAR", trends_text(uid, user["plan"]))
     elif cmd == "/recent":
         rows = q("SELECT * FROM leads WHERE user_id=? ORDER BY created DESC LIMIT 10", uid)
         out = []
@@ -281,7 +369,7 @@ async def command(event, admins, listener):
                        f"🏷 {e(r['matched'])} • {where}")
         await say(event, "RECENT BUYERS", "\n\n".join(out) or "No leads yet.")
     else:
-        await event.reply(HELP, parse_mode="html")
+        await show_menu(event)
 
 async def on_post(event, bot):
     text = event.raw_text or ""
@@ -302,6 +390,11 @@ async def on_post(event, bot):
         link = None
     digest = hashlib.sha256(" ".join(text.lower().split()).encode()).hexdigest()
 
+    try:
+        count_demand(event.chat_id, buyer_id, digest, text)
+    except Exception:
+        logging.exception("Could not count demand")
+
     for user in q("SELECT * FROM users WHERE expires>? AND paused=0", time.time()):
         uid = user["id"]
         allowed = q("SELECT chat_id FROM groups WHERE user_id=? ORDER BY title, chat_id LIMIT ?",
@@ -321,6 +414,15 @@ async def on_post(event, bot):
             continue
         sent = q("SELECT COUNT(*) c FROM leads WHERE user_id=? AND created>?", uid, day)[0]["c"]
         if max_alerts is not None and sent >= max_alerts:
+            if time.time() - limit_notified.get(uid, 0) > 86400:
+                limit_notified[uid] = time.time()
+                try:
+                    await bot.send_message(uid, card("DAILY LIMIT REACHED",
+                        f"A new buyer matching <b>{html.escape(', '.join(found))}</b> just posted, "
+                        f"but you've used all {max_alerts} alerts.\n\n" + VIP_PERKS),
+                        parse_mode="html", buttons=upgrade_buttons(user["plan"]))
+                except Exception:
+                    logging.exception("Could not notify %s", uid)
             continue
         matched = ", ".join(found)
         q("INSERT INTO leads(user_id,buyer_id,hash,text,matched,source,link,created,name,username) "
@@ -337,6 +439,10 @@ async def on_post(event, bot):
             row.append(Button.url("📩 View Buyer Post", link))
         if username:
             row.append(Button.url("💬 Contact Buyer", f"https://t.me/{username}"))
+        if user["plan"] == "vip":
+            msg = "👑 <b>VIP ALERT</b>\n" + msg
+        elif max_alerts is not None:
+            msg += f"\n\n⚡ {max(0, max_alerts - sent - 1)} alerts left today"
         buttons = ([row] if row else []) + [[Button.inline("🚫 Ignore Future Messages", f"ig:{buyer_id}")]]
         try:
             await bot.send_message(uid, msg, buttons=buttons, parse_mode="html", link_preview=False)
@@ -344,6 +450,41 @@ async def on_post(event, bot):
             await asyncio.sleep(err.seconds)
         except Exception:
             logging.exception("Could not alert %s", uid)
+
+async def send_reminders(bot):
+    now = time.time()
+    for user in q("SELECT * FROM users WHERE expires>?", now - 86400):
+        uid, plan, stage = user["id"], user["plan"], user["reminded"] or 0
+        left = user["expires"] - now
+        if left <= 0 and stage < 2:
+            new_stage, title = 2, "YOUR PLAN HAS ENDED"
+        elif 0 < left <= 3 * 3600 and stage < 1:
+            new_stage, title = 1, "YOUR PLAN ENDS SOON"
+        else:
+            continue
+        since = user["expires"] - PLANS[plan][1] * 86400
+        found = q("SELECT COUNT(*) AS c FROM leads WHERE user_id=? AND created>?", uid, since)[0]["c"]
+        body = f"💎 Plan: <b>{plan.upper()}</b>\n"
+        if found:
+            body += f"🚨 Buyer alerts you received: <b>{found}</b>\n"
+        body += "⏳ Alerts have stopped." if new_stage == 2 else "⏳ Less than 3 hours left."
+        if plan != "vip":
+            body += "\n\n" + VIP_PERKS
+        q("UPDATE users SET reminded=? WHERE id=?", new_stage, uid)
+        try:
+            await bot.send_message(uid, card(title, body), parse_mode="html",
+                                   buttons=upgrade_buttons(plan) or upgrade_buttons(label="🔁 Renew VIP"))
+        except Exception:
+            logging.exception("Could not remind %s", uid)
+
+async def reminder_loop(bot):
+    while True:
+        try:
+            await send_reminders(bot)
+            q("DELETE FROM trends WHERE hour<?", int(time.time() // 3600) - 168)
+        except Exception:
+            logging.exception("Reminder check failed")
+        await asyncio.sleep(300)
 
 async def ping(reader, writer):
     """Tiny web page so Render sees an open port and the pinger gets an answer."""
@@ -386,6 +527,16 @@ async def main():
     async def _ignore(event):
         q("INSERT INTO ignored VALUES(?,?) ON CONFLICT DO NOTHING", event.sender_id, int(event.pattern_match.group(1)))
         await event.answer("You won't get alerts from this buyer again.", alert=True)
+
+    @bot.on(events.CallbackQuery(pattern=rb"^m:(status|recent|keywords|groups|plans|trends)$"))
+    async def _menu(event):
+        await event.answer()
+        cmd = "/" + event.pattern_match.group(1).decode()
+        tap = SimpleNamespace(is_private=event.is_private, sender_id=event.sender_id,
+                              raw_text=cmd, reply=event.respond)
+        await command(tap, admins, listener)
+
+    reminders = asyncio.create_task(reminder_loop(bot))
 
     @listener.on(events.NewMessage(incoming=True))
     async def _post(event):
