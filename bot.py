@@ -301,7 +301,7 @@ async def ping(reader, writer):
 async def main():
     api_id, api_hash = int(os.environ["API_ID"]), os.environ["API_HASH"]
     admins = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
-    saved = os.getenv("SESSION_STRING")
+    saved = "".join(os.getenv("SESSION_STRING", "").split())
     if os.getenv("PORT"):
         await asyncio.start_server(ping, "0.0.0.0", int(os.environ["PORT"]))
     if os.getenv("RENDER"):
