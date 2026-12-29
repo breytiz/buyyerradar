@@ -1,5 +1,6 @@
 import asyncio, hashlib, html, logging, os, re, secrets, sqlite3, time
 from types import SimpleNamespace
+from urllib.parse import quote
 from dotenv import load_dotenv
 from telethon import TelegramClient, events, Button, utils
 from telethon.sessions import StringSession
@@ -16,7 +17,7 @@ limit_notified = {}
 
 # plan: (price PHP, days, max keywords, max alerts per day); None = unlimited
 PLANS = {
-    "trial": (10, 1, 5, 50),
+    "trial": (0, 1, 5, 50),   # free, once per new user
     "go": (27, 3, 15, 150),
     "plus": (59, 7, 25, 300),
     "pro": (189, 15, 50, 500),
@@ -27,7 +28,11 @@ GROUP_LIMITS = {"trial": 2, "go": 5, "plus": 10, "pro": 20, "vip": 30}
 JOIN_DELAY = 60  # seconds between joins, to lower the risk of Telegram limits
 join_lock = asyncio.Lock()
 last_join = 0.0
-BUY_RE = re.compile(r"(?<!\w)(lf|wtb|iso|looking for|want to buy|in search of)(?!\w)", re.I)
+BUY_RE = re.compile(r"(?<!\w)(lf|wtb|iso|looking for|want to buy|in search of|buying|need|how much|hm|"
+                    r"who sells|who has|anyone selling|hanap|naghahanap|pabili|bibili|magkano|meron ba|"
+                    r"sino may|sinong may)(?!\w)", re.I)
+# used only in "all" mode, to skip obvious seller ads
+SELL_RE = re.compile(r"(?<!\w)(wts|selling|for sale|onhand|on hand|restock|price ?list)(?!\w)", re.I)
 
 DB_URL = os.getenv("DATABASE_URL")
 if os.getenv("RENDER") and not DB_URL:
@@ -76,6 +81,18 @@ for column in ("name", "username"):   # upgrade older databases
     except Exception:
         pass   # column already exists
 try:
+    q("ALTER TABLE users ADD COLUMN matching TEXT DEFAULT 'exact'")
+except Exception:
+    pass
+try:
+    q("ALTER TABLE users ADD COLUMN reply TEXT")
+except Exception:
+    pass
+try:
+    q("ALTER TABLE users ADD COLUMN mode TEXT DEFAULT 'smart'")
+except Exception:
+    pass
+try:
     q("ALTER TABLE users ADD COLUMN reminded INTEGER DEFAULT 0")
 except Exception:
     pass
@@ -85,6 +102,11 @@ TREND_PRODUCTS = {
     "CapCut": ["capcut"], "Spotify": ["spotify", "spoti"], "Netflix": ["netflix", "nf"],
     "Canva": ["canva"], "ChatGPT": ["chatgpt", "gpt"], "YouTube": ["youtube", "yt"],
     "Disney+": ["disney", "disney+"], "Viu": ["viu"], "Prime": ["prime"], "HBO": ["hbo", "max"],
+    "Rent": ["rent", "for rent", "rental"], "Roblox": ["roblox", "robux"],
+    "Mobile Legends": ["ml", "mlbb", "mobile legends"], "Load": ["load"],
+    "Editing": ["edit", "editor", "editing"], "Layout": ["layout"], "Logo": ["logo"],
+    "Telegram Premium": ["tg prem", "telegram premium", "tg premium"],
+    "Discord Nitro": ["nitro"], "Grammarly": ["grammarly"], "Quizlet": ["quizlet"],
 }
 TREND_PLANS = ("go", "plus", "pro", "vip")
 counted = {}   # (chat, buyer, post) -> time, so reposts aren't counted twice
@@ -128,15 +150,45 @@ def trends_text(uid, plan):
         out += "\n\n⏰ Busiest hour: " + time.strftime("%I %p", time.localtime(busiest * 3600)).lstrip("0")
     return out
 
-def matches(text, words):
+def has_word(text, word):
+    return re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text, re.I) is not None
+
+def keyword_hit(text, keyword, match):
+    """exact: the phrase as typed. broad: every word of it, anywhere, in any order."""
+    if match == "broad":
+        parts = [p for p in re.split(r"[\s,;/|]+", keyword) if p]
+        return bool(parts) and all(has_word(text, p) for p in parts)
+    return has_word(text, keyword)
+
+def matches(text, words, mode="smart", match="exact"):
     """Keywords found in a buyer post; empty list if it isn't a buyer post."""
-    if not BUY_RE.search(text):
+    if not BUY_RE.search(text) and (mode != "all" or SELL_RE.search(text)):
         return []
-    return [w for w in words if re.search(rf"(?<!\w){re.escape(w)}(?!\w)", text, re.I)]
+    return [w for w in words if keyword_hit(text, w, match)]
 
 def active_user(uid):
     r = q("SELECT * FROM users WHERE id=? AND expires>?", uid, time.time())
     return r[0] if r else None
+
+q("CREATE TABLE IF NOT EXISTS freetrials(user_id BIGINT PRIMARY KEY)")
+
+def claim_free_trial(uid):
+    """True if this is a brand-new user who hasn't had the free trial."""
+    if q("SELECT 1 AS x FROM users WHERE id=?", uid):
+        return False
+    if not q("INSERT INTO freetrials VALUES(?) ON CONFLICT DO NOTHING RETURNING user_id", uid):
+        return False
+    q("INSERT INTO users(id,plan,expires,paused,reminded) VALUES(?,?,?,0,0) ON CONFLICT(id) DO NOTHING",
+      uid, "trial", time.time() + PLANS["trial"][1] * 86400)
+    return True
+
+def keyword_list(uid):
+    return [r["word"] for r in q("SELECT word FROM keywords WHERE user_id=? ORDER BY word", uid)]
+
+def fill_reply(template, keyword):
+    """Put the matched product into the seller's saved message."""
+    product = re.sub(r"^(lf|wtb|iso)\s+", "", keyword, flags=re.I)
+    return template.replace("{product}", product)
 
 def activate(uid, key):
     # one statement claims the key, so it can't be used twice
@@ -224,6 +276,8 @@ def menu_buttons(plan=None):
     rows = [[Button.inline("📊 My Status", b"m:status"), Button.inline("🚨 Recent Buyers", b"m:recent")],
             [Button.inline("🔎 Keywords", b"m:keywords"), Button.inline("📡 Groups", b"m:groups")],
             [Button.inline("📈 Demand Radar", b"m:trends"), Button.inline("💎 View Plans", b"m:plans")]]
+    if plan is None:
+        rows.insert(0, [Button.inline("🎁 Start Free Trial", b"m:freetrial")])
     return rows + (upgrade_buttons(plan) or [])
 
 async def show_menu(event):
@@ -237,6 +291,7 @@ VIP_PERKS = ("👑 <b>VIP UNLOCKS</b>\n✅ Unlimited keywords\n✅ Unlimited ale
 HELP = card(html.escape(BOT_NAME.upper()), """<i>Find buyers before your competitors do.</i>
 
 🔑 <b>ACCOUNT</b>
+/freetrial • 24 hours free for new users
 /activate KEY • use a license key
 /status • plan and alerts left
 /plans • prices
@@ -249,7 +304,10 @@ HELP = card(html.escape(BOT_NAME.upper()), """<i>Find buyers before your competi
 🔎 <b>KEYWORDS</b>
 /add word, word • add keywords
 /keywords • your keywords
-/remove word • delete a keyword
+/remove 1, 2, 3 • delete keywords by number
+/reply your message • ready-made answer to buyers
+/match • exact or broad keywords
+/mode • smart or all posts
 
 🔔 <b>ALERTS</b>
 /recent • last 10 buyers
@@ -267,7 +325,7 @@ async def command(event, admins, listener):
     if cmd in ("/start", "/help"):
         return await show_menu(event)
     if cmd == "/plans":
-        lines = [f"🌟 <b>{d} DAY {n.upper()}</b> • ₱{p}\n     {k or 'Unlimited'} keywords • "
+        lines = [f"🌟 <b>{d} DAY {n.upper()}</b> • {f'₱{p}' if p else 'FREE (/freetrial)'}\n     {k or 'Unlimited'} keywords • "
                  f"{a or 'Unlimited'} alerts/day • {GROUP_LIMITS[n]} groups"
                  for n, (p, d, k, a) in PLANS.items()]
         return await say(event, "PLANS", "\n\n".join(lines) + "\n\n📈 Demand Radar: Go and above\n\n" + VIP_PERKS, upgrade_buttons())
@@ -278,6 +336,13 @@ async def command(event, admins, listener):
         q("INSERT INTO licenses(key,plan) VALUES(?,?)", key, arg)
         return await say(event, "NEW LICENSE KEY",
                          f"🔑 <code>{key}</code>\n📦 Plan: <b>{arg.upper()}</b>\n\n<i>Tap the key to copy it.</i>")
+    if cmd == "/freetrial":
+        if not claim_free_trial(uid):
+            return await say(event, "FREE TRIAL", "The free trial is for new users, once only.",
+                             upgrade_buttons(label="🔑 Get a key"))
+        return await say(event, "FREE TRIAL STARTED",
+                         "🎁 You have <b>24 hours</b>!\n\n1️⃣ /addgroup @groupname\n"
+                         "2️⃣ /add your product\n3️⃣ Watch for alerts 🚨", menu_buttons("trial"))
     if cmd == "/activate":
         plan = activate(uid, arg)
         if not plan:
@@ -290,9 +355,10 @@ async def command(event, admins, listener):
 
     user = active_user(uid)
     if not user:
-        return await say(event, "NO ACTIVE PLAN", "🔒 Use /activate KEY or see /plans.", upgrade_buttons(label="🔑 Get a key"))
+        return await say(event, "NO ACTIVE PLAN", "🎁 New here? Send /freetrial\n🔒 Or use /activate KEY. See /plans.",
+                         upgrade_buttons(label="🔑 Get a key"))
     _, _, max_kw, max_alerts = PLANS[user["plan"]]
-    words = [r["word"] for r in q("SELECT word FROM keywords WHERE user_id=?", uid)]
+    words = keyword_list(uid)
     mine = q("SELECT * FROM groups WHERE user_id=? ORDER BY title, chat_id", uid)
     e = html.escape
 
@@ -321,15 +387,29 @@ async def command(event, admins, listener):
             await say(event, "NOTHING ADDED", "Empty, already added, or your plan limit is reached.",
                       upgrade_buttons(user["plan"]))
     elif cmd == "/remove":
-        word = arg.lower()
-        if word not in words:
-            return await say(event, "NOT FOUND", "That keyword isn't on your list. See /keywords.")
-        q("DELETE FROM keywords WHERE user_id=? AND word=?", uid, word)
-        await say(event, "KEYWORD REMOVED", f"🗑 {e(word)}")
+        picked, unknown = [], []
+        for item in (x.strip().lower() for x in arg.split(",")):
+            if item.isdigit() and 0 < int(item) <= len(words):
+                picked.append(words[int(item) - 1])
+            elif item in words:
+                picked.append(item)
+            elif item:
+                unknown.append(item)
+        picked = list(dict.fromkeys(picked))
+        if not picked:
+            return await say(event, "REMOVE KEYWORDS",
+                             "Use: /remove 1, 2, 3\nSee the numbers with /keywords.")
+        for word in picked:
+            q("DELETE FROM keywords WHERE user_id=? AND word=?", uid, word)
+        body = "\n".join(f"🗑 {e(w)}" for w in picked)
+        if unknown:
+            body += "\n\n⚠️ Not found: " + e(", ".join(unknown))
+        await say(event, "KEYWORDS REMOVED", body)
     elif cmd == "/keywords":
         shown = words[:max_kw]
         await say(event, f"YOUR KEYWORDS ({len(shown)}/{max_kw or '∞'})",
-                  "\n".join(f"🔎 {e(w)}" for w in shown) or "No keywords yet. Use /add.")
+                  ("\n".join(f"{i}. 🔎 {e(w)}" for i, w in enumerate(shown, 1))
+                   + "\n\nRemove several: /remove 1, 2, 3") if shown else "No keywords yet. Use /add.")
     elif cmd in ("/pause", "/resume"):
         q("UPDATE users SET paused=? WHERE id=?", int(cmd == "/pause"), uid)
         if cmd == "/pause":
@@ -353,6 +433,42 @@ async def command(event, admins, listener):
                   f"📡 Groups: {len(mine)}/{GROUP_LIMITS[user['plan']]}\n\n"
                   f"{'⏸ Alerts are paused' if user['paused'] else '🟢 Alerts are on'}"
                   + ("" if user["plan"] == "vip" else "\n\n" + VIP_PERKS), upgrade_buttons(user["plan"]))
+    elif cmd == "/reply":
+        if arg.lower() == "off":
+            q("UPDATE users SET reply=NULL WHERE id=?", uid)
+            return await say(event, "QUICK REPLY OFF", "Alerts won't include a ready message.")
+        if len(arg) > 300:
+            return await say(event, "TOO LONG", "Keep your quick reply under 300 characters.")
+        if arg:
+            q("UPDATE users SET reply=? WHERE id=?", arg, uid)
+            return await say(event, "QUICK REPLY SAVED",
+                             f"<code>{e(arg)}</code>\n\nIt will appear on your next alerts.")
+        current = f"<code>{e(user['reply'])}</code>" if user["reply"] else "Not set yet."
+        await say(event, "QUICK REPLY",
+                  f"{current}\n\nSave one like this:\n<code>/reply Hi! I have {{product}} available. Interested?</code>\n\n"
+                  "{product} becomes what the buyer asked for.\nTurn off with /reply off")
+    elif cmd == "/match":
+        current = arg.lower()
+        if current in ("exact", "broad"):
+            q("UPDATE users SET matching=? WHERE id=?", current, uid)
+        else:
+            current = user["matching"] or "exact"
+        await say(event, "KEYWORD MATCHING",
+                  f"Current: <b>{current.upper()}</b>\n\n"
+                  "🎯 /match exact • the phrase as you typed it\n"
+                  "<i>lf capcut → \"lf capcut i buy now\"</i>\n\n"
+                  "🌐 /match broad • all your words, in any order\n"
+                  "<i>lf capcut → \"lf, tiktok, capcut\"</i>")
+    elif cmd == "/mode":
+        if arg.lower() in ("smart", "all"):
+            q("UPDATE users SET mode=? WHERE id=?", arg.lower(), uid)
+            current = arg.lower()
+        else:
+            current = user["mode"] or "smart"
+        await say(event, "DETECTION MODE",
+                  f"Current: <b>{current.upper()}</b>\n\n"
+                  "🎯 /mode smart • posts that sound like a buyer (LF, hanap, pabili, hm and more)\n"
+                  "🌐 /mode all • any post with your keyword, skipping obvious seller ads")
     elif cmd == "/trends":
         if user["plan"] not in TREND_PLANS:
             return await say(event, "DEMAND RADAR",
@@ -373,7 +489,9 @@ async def command(event, admins, listener):
 
 async def on_post(event, bot):
     text = event.raw_text or ""
-    if event.is_private or event.out or not BUY_RE.search(text):
+    if event.is_private or event.out or not text:
+        return
+    if not q("SELECT 1 AS x FROM groups WHERE chat_id=? LIMIT 1", event.chat_id):
         return
     sender, chat = await event.get_sender(), await event.get_chat()
     if sender is None or getattr(sender, "bot", False):
@@ -402,8 +520,8 @@ async def on_post(event, bot):
         if event.chat_id not in [g["chat_id"] for g in allowed]:
             continue
         _, _, max_kw, max_alerts = PLANS[user["plan"]]
-        words = [r["word"] for r in q("SELECT word FROM keywords WHERE user_id=?", uid)][:max_kw]
-        found = matches(text, words)
+        words = keyword_list(uid)[:max_kw]
+        found = matches(text, words, user["mode"] or "smart", user["matching"] or "exact")
         if not found:
             continue
         if q("SELECT 1 FROM ignored WHERE user_id=? AND buyer_id=?", uid, buyer_id):
@@ -430,15 +548,20 @@ async def on_post(event, bot):
           uid, buyer_id, digest, text[:500], matched, source, link, time.time(), name, username)
 
         e = html.escape
+        title = "BUYER FOUND" if BUY_RE.search(text) else "KEYWORD FOUND"
         who = e(name) + (f" (@{e(username)})" if username else "")
-        msg = (f"🚨 <b>BUYER FOUND</b> • {e(matched)}\n\n💬 <i>\"{e(text[:500])}\"</i>\n\n"
+        msg = (f"🚨 <b>{title}</b> • {e(matched)}\n\n💬 <i>\"{e(text[:500])}\"</i>\n\n"
                f"📍 <b>Source:</b> {e(source)}\n👤 <b>Buyer:</b> {who}\n"
                f"🕐 <b>Posted:</b> {event.date.astimezone():%I:%M %p}")
+        ready = fill_reply(user["reply"], found[0]) if user["reply"] else None
+        if ready:
+            msg += f"\n\n✍️ <b>Quick reply</b> (tap to copy)\n<code>{e(ready)}</code>"
         row = []
         if link:
             row.append(Button.url("📩 View Buyer Post", link))
         if username:
-            row.append(Button.url("💬 Contact Buyer", f"https://t.me/{username}"))
+            prefill = f"?text={quote(ready)}" if ready else ""
+            row.append(Button.url("💬 Contact Buyer", f"https://t.me/{username}{prefill}"))
         if user["plan"] == "vip":
             msg = "👑 <b>VIP ALERT</b>\n" + msg
         elif max_alerts is not None:
@@ -528,7 +651,7 @@ async def main():
         q("INSERT INTO ignored VALUES(?,?) ON CONFLICT DO NOTHING", event.sender_id, int(event.pattern_match.group(1)))
         await event.answer("You won't get alerts from this buyer again.", alert=True)
 
-    @bot.on(events.CallbackQuery(pattern=rb"^m:(status|recent|keywords|groups|plans|trends)$"))
+    @bot.on(events.CallbackQuery(pattern=rb"^m:(status|recent|keywords|groups|plans|trends|freetrial)$"))
     async def _menu(event):
         await event.answer()
         cmd = "/" + event.pattern_match.group(1).decode()
