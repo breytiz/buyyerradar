@@ -1,4 +1,4 @@
-import asyncio, hashlib, html, logging, os, re, secrets, sqlite3, time
+import asyncio, hashlib, html, logging, os, re, secrets, sqlite3, time, unicodedata
 from types import SimpleNamespace
 from urllib.parse import quote
 from dotenv import load_dotenv
@@ -182,6 +182,55 @@ def claim_free_trial(uid):
       uid, "trial", time.time() + PLANS["trial"][1] * 86400)
     return True
 
+q("CREATE TABLE IF NOT EXISTS names(user_id BIGINT PRIMARY KEY, name TEXT)")
+
+async def remember_name(event):
+    """Save who this is, so /subs can show a username instead of a number."""
+    try:
+        sender = await event.get_sender()
+        username = getattr(sender, "username", None)
+        name = f"@{username}" if username else utils.get_display_name(sender)
+        if name:
+            q("INSERT INTO names VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET name=excluded.name",
+              event.sender_id, name)
+    except Exception:
+        logging.exception("Could not save name")
+
+def subscriber_pages():
+    """Active subscribers, soonest to expire first, split to fit Telegram messages."""
+    now = time.time()
+    rows = q("SELECT u.id, u.plan, u.expires, u.paused, n.name FROM users u "
+             "LEFT JOIN names n ON n.user_id=u.id WHERE u.expires>? ORDER BY u.expires", now)
+    lines = []
+    for i, r in enumerate(rows, 1):
+        hours, minutes = divmod(int((r["expires"] - now) // 60), 60)
+        who = html.escape(r["name"]) if r["name"] else "No name yet"
+        lines.append(f"<b>{i}.</b> {who} (<code>{r['id']}</code>)\n"
+                     f"     {r['plan'].upper()} • {hours}h {minutes}m left{' • paused' if r['paused'] else ''}")
+    return len(rows), ["\n".join(lines[i:i + 25]) for i in range(0, len(lines), 25)]
+
+async def announce(client, text):
+    """Send a message to everyone who has used the bot. Returns (sent, failed)."""
+    ids = [r["id"] for r in q("SELECT id FROM users UNION SELECT user_id FROM names")]
+    msg = card("ANNOUNCEMENT", html.escape(text))
+    sent = failed = 0
+    for uid in ids:
+        for attempt in (1, 2):
+            try:
+                await client.send_message(uid, msg, parse_mode="html", link_preview=False)
+                sent += 1
+            except FloodWaitError as err:
+                if attempt == 1:
+                    await asyncio.sleep(err.seconds)
+                    continue
+                failed += 1
+            except Exception:   # blocked the bot, deleted account, etc.
+                logging.warning("Announcement not delivered to %s", uid)
+                failed += 1
+            break
+        await asyncio.sleep(0.1)   # stay under Telegram's send limit
+    return sent, failed
+
 def keyword_list(uid):
     return [r["word"] for r in q("SELECT word FROM keywords WHERE user_id=? ORDER BY word", uid)]
 
@@ -319,8 +368,9 @@ async def command(event, admins, listener):
     if not event.is_private:
         return
     uid = event.sender_id
-    cmd, _, arg = event.raw_text.strip().partition(" ")
-    cmd, arg = cmd.lower().split("@")[0], arg.strip()
+    parts = event.raw_text.strip().split(maxsplit=1)   # keeps line breaks in the rest
+    cmd = parts[0].lower().split("@")[0]
+    arg = parts[1].strip() if len(parts) > 1 else ""
 
     if cmd in ("/start", "/help"):
         return await show_menu(event)
@@ -329,6 +379,19 @@ async def command(event, admins, listener):
                  f"{a or 'Unlimited'} alerts/day • {GROUP_LIMITS[n]} groups"
                  for n, (p, d, k, a) in PLANS.items()]
         return await say(event, "PLANS", "\n\n".join(lines) + "\n\n📈 Demand Radar: Go and above\n\n" + VIP_PERKS, upgrade_buttons())
+    if cmd == "/subs" and uid in admins:
+        total, pages = subscriber_pages()
+        for page in pages or ["No active subscribers."]:
+            await say(event, f"SUBSCRIBERS ({total})", page)
+        return
+    if cmd == "/announcement" and uid in admins:
+        if not arg:
+            return await say(event, "ANNOUNCEMENT", "Use: /announcement your message")
+        if len(arg) > 3000:
+            return await say(event, "TOO LONG", "Keep it under 3000 characters.")
+        await say(event, "SENDING", "⏳ Please wait.")
+        sent, failed = await announce(event.client, arg)
+        return await say(event, "ANNOUNCEMENT SENT", f"✅ Delivered: {sent}\n❌ Not delivered: {failed}")
     if cmd == "/genkey" and uid in admins:
         if arg not in PLANS:
             return await say(event, "CREATE A KEY", "Use: /genkey " + "|".join(PLANS))
@@ -488,7 +551,7 @@ async def command(event, admins, listener):
         await show_menu(event)
 
 async def on_post(event, bot):
-    text = event.raw_text or ""
+    text = unicodedata.normalize("NFKC", event.raw_text or "")   # reads fancy fonts
     if event.is_private or event.out or not text:
         return
     if not q("SELECT 1 AS x FROM groups WHERE chat_id=? LIMIT 1", event.chat_id):
@@ -644,6 +707,8 @@ async def main():
 
     @bot.on(events.NewMessage(incoming=True, pattern=r"^/"))
     async def _cmd(event):
+        if event.is_private:
+            await remember_name(event)
         await command(event, admins, listener)
 
     @bot.on(events.CallbackQuery(pattern=rb"^ig:(-?\d+)$"))
