@@ -7,7 +7,7 @@ from telethon.sessions import StringSession
 from telethon.errors import FloodWaitError, InviteRequestSentError, UserAlreadyParticipantError
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
-from telethon.tl.types import Channel, ChatInviteAlready
+from telethon.tl.types import Channel, ChatInviteAlready, PeerUser
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -196,6 +196,20 @@ async def remember_name(event):
     except Exception:
         logging.exception("Could not save name")
 
+async def fill_names(client):
+    """Ask Telegram for the names of active subscribers we don't have yet."""
+    for r in q("SELECT u.id FROM users u LEFT JOIN names n ON n.user_id=u.id "
+               "WHERE u.expires>? AND n.name IS NULL", time.time()):
+        try:
+            person = await client.get_entity(PeerUser(r["id"]))
+            username = getattr(person, "username", None)
+            name = f"@{username}" if username else utils.get_display_name(person)
+            if name:
+                q("INSERT INTO names VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET name=excluded.name",
+                  r["id"], name)
+        except Exception:
+            logging.warning("Could not look up %s", r["id"])
+
 def subscriber_pages():
     """Active subscribers, soonest to expire first, split to fit Telegram messages."""
     now = time.time()
@@ -380,6 +394,7 @@ async def command(event, admins, listener):
                  for n, (p, d, k, a) in PLANS.items()]
         return await say(event, "PLANS", "\n\n".join(lines) + "\n\n📈 Demand Radar: Go and above\n\n" + VIP_PERKS, upgrade_buttons())
     if cmd == "/subs" and uid in admins:
+        await fill_names(event.client)
         total, pages = subscriber_pages()
         for page in pages or ["No active subscribers."]:
             await say(event, f"SUBSCRIBERS ({total})", page)
